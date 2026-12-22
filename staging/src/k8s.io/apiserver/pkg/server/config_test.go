@@ -87,9 +87,12 @@ func TestAuthorizeClientBearerTokenNoops(t *testing.T) {
 	}
 }
 
-func TestAuthorizeClientBearerTokenRequiredGroups(t *testing.T) {
+func TestAuthorizeClientBearerToken(t *testing.T) {
 	fakeAuthenticator := authenticator.RequestFunc(func(req *http.Request) (*authenticator.Response, bool, error) {
-		return &authenticator.Response{User: &user.DefaultInfo{}}, false, nil
+		if req.Header.Get("Authorization") != "Bearer otherToken" {
+			t.Error("unexpected request passed to the delegate")
+		}
+		return &authenticator.Response{User: &user.DefaultInfo{Name: "other"}}, true, nil
 	})
 	fakeAuthorizer := authorizer.AuthorizerFunc(func(ctx context.Context, a authorizer.Attributes) (authorizer.Decision, string, error) {
 		return authorizer.DecisionAllow, "", nil
@@ -100,18 +103,40 @@ func TestAuthorizeClientBearerTokenRequiredGroups(t *testing.T) {
 
 	AuthorizeClientBearerToken(target, authN, authC)
 
-	fakeRequest, err := http.NewRequest("", "", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	fakeRequest.Header.Set("Authorization", "bearer secretToken")
-	rsp, _, err := authN.Authenticator.AuthenticateRequest(fakeRequest)
-	if err != nil {
-		t.Fatal(err)
-	}
-	expectedGroups := []string{user.AllAuthenticated, user.SystemPrivilegedGroup}
-	if !reflect.DeepEqual(expectedGroups, rsp.User.GetGroups()) {
-		t.Fatalf("unexpected groups = %v returned, expected = %v", rsp.User.GetGroups(), expectedGroups)
+	for _, tc := range []struct {
+		name, remoteAddr, token, wantUser string
+	}{
+		{"IPv4 loopback", "127.0.0.1:1234", target.BearerToken, user.APIServerUser},
+		{"IPv6 loopback", "[::1]:1234", target.BearerToken, user.APIServerUser},
+		{"IPv4-mapped loopback", "[::ffff:127.0.0.1]:1234", target.BearerToken, user.APIServerUser},
+		{"remote IPv4", "192.0.2.1:1234", target.BearerToken, ""},
+		{"remote IPv6", "[2001:db8::1]:1234", target.BearerToken, ""},
+		{"missing peer", "", target.BearerToken, ""},
+		{"malformed peer", "127.0.0.1:invalid", target.BearerToken, ""},
+		{"other token", "192.0.2.1:1234", "otherToken", "other"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			req.RemoteAddr = tc.remoteAddr
+			req.Header.Set("Authorization", "Bearer "+tc.token)
+			req.Header.Set("X-Forwarded-For", "127.0.0.1")
+			resp, ok, err := authN.Authenticator.AuthenticateRequest(req)
+			if tc.wantUser == "" {
+				if err == nil || ok || resp != nil {
+					t.Fatalf("expected rejection, got response=%v, ok=%v, err=%v", resp, ok, err)
+				}
+				return
+			}
+			if err != nil || !ok || resp.User.GetName() != tc.wantUser {
+				t.Fatalf("expected %q, got response=%v, ok=%v, err=%v", tc.wantUser, resp, ok, err)
+			}
+			if tc.wantUser == user.APIServerUser {
+				expectedGroups := []string{user.AllAuthenticated, user.SystemPrivilegedGroup}
+				if !reflect.DeepEqual(expectedGroups, resp.User.GetGroups()) {
+					t.Fatalf("unexpected groups = %v, expected %v", resp.User.GetGroups(), expectedGroups)
+				}
+			}
+		})
 	}
 }
 

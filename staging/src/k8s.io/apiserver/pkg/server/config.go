@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	goruntime "runtime"
 	"runtime/debug"
@@ -1246,9 +1247,8 @@ func (s *SecureServingInfo) HostPort() (string, int, error) {
 	return host, port, nil
 }
 
-// AuthorizeClientBearerToken wraps the authenticator and authorizer in loopback authentication logic
-// if the loopback client config is specified AND it has a bearer token. Note that if either authn or
-// authz is nil, this function won't add a token authenticator or authorizer.
+// AuthorizeClientBearerToken accepts the privileged bearer token only from loopback peers.
+// It requires a loopback token, an authenticator and an authorizer.
 func AuthorizeClientBearerToken(loopback *restclient.Config, authn *AuthenticationInfo, authz *AuthorizationInfo) {
 	if loopback == nil || len(loopback.BearerToken) == 0 {
 		return
@@ -1264,16 +1264,31 @@ func AuthorizeClientBearerToken(loopback *restclient.Config, authn *Authenticati
 	}
 
 	privilegedLoopbackToken := loopback.BearerToken
-	var uid = uuid.New().String()
+	loopbackUID := uuid.New().String()
 	tokens := make(map[string]*user.DefaultInfo)
 	tokens[privilegedLoopbackToken] = &user.DefaultInfo{
 		Name:   user.APIServerUser,
-		UID:    uid,
+		UID:    loopbackUID,
 		Groups: []string{user.AllAuthenticated, user.SystemPrivilegedGroup},
 	}
 
 	tokenAuthenticator := authenticatorfactory.NewFromTokens(tokens, authn.APIAudiences)
-	authn.Authenticator = authenticatorunion.New(tokenAuthenticator, authn.Authenticator)
+	combined := authenticatorunion.New(tokenAuthenticator, authn.Authenticator)
+	authn.Authenticator = authenticator.RequestFunc(func(req *http.Request) (*authenticator.Response, bool, error) {
+		resp, ok, err := combined.AuthenticateRequest(req)
+		// Only the loopback token gets this per-server UID. Check it after the
+		// union so a rejected token cannot fall through to another authenticator.
+		if !ok || resp.User.GetUID() != loopbackUID {
+			return resp, ok, err
+		}
+
+		// Check the direct peer, never a client-supplied forwarding header.
+		peer, err := netip.ParseAddrPort(req.RemoteAddr)
+		if err != nil || !peer.Addr().IsLoopback() {
+			return nil, false, fmt.Errorf("invalid bearer token")
+		}
+		return resp, true, nil
+	})
 }
 
 // For testing purpose only

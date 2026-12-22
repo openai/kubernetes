@@ -60,6 +60,7 @@ func setupAPIServer(tCtx ktesting.TContext) (ktesting.TContext, http.Handler, *i
 			generic.BuildHandlerChainFunc = func(apiHandler http.Handler, c *genericapiserver.Config) http.Handler {
 				chain := prevBuildChain(apiHandler, c)
 				handler = http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+					req.RemoteAddr = "127.0.0.1:1234"
 					req.Header.Set("Authorization", bearer)
 					chain.ServeHTTP(w, req)
 				})
